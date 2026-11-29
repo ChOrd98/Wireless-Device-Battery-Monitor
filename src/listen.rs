@@ -2,6 +2,8 @@
 //! collection of the device, records the input reports each one pushes for a while, and asks each
 //! for its input / feature reports 1..8 (reads only, nothing is written to the device). The result
 //! is saved as a text file on the desktop and opened in Notepad, ready to paste into an issue.
+//! On a Raigor dongle (`1EA7:0066` / `0064`) the 256-byte status page is also requested with
+//! `B5 05` at the start and at the end: the only write of this diagnostic.
 use std::fmt::Write as _;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -15,6 +17,10 @@ use crate::util::hex4;
 
 const LISTEN_MS: u64 = 15_000;
 const MAX_FRAMES: usize = 40;
+const RAIGOR_VID: u16 = 0x1EA7;
+const RAIGOR_PIDS: [u16; 2] = [0x0066, 0x0064];
+const RAIGOR_REQUEST: [u8; 8] = [0xB5, 0x05, 0, 0, 0, 0, 0, 0];
+const RAIGOR_PAGE_MS: u64 = 2000;
 
 /// Hex dump, cut after 64 bytes (long feature reports are mostly zeros).
 fn hex(b: &[u8]) -> String {
@@ -43,6 +49,42 @@ fn desktop_dir() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
+/// The page streamed as 64 frames `B5 05 AA 04 d0 d1 d2 d3`, AA = 00, 04 .. FC.
+fn raigor_page(c: &HidColl) -> Option<Vec<Option<u8>>> {
+    let d = HidDev::open(c)?;
+    d.flush();
+    if !d.write(&RAIGOR_REQUEST) {
+        return None;
+    }
+    let mut page = vec![None; 256];
+    let mut frames = 0;
+    let end = crate::util::Deadline::in_ms(RAIGOR_PAGE_MS);
+    while frames < 64 && !end.passed() {
+        let Some(r) = d.read(end.left_ms().min(200)) else { continue };
+        if r.len() == 8 && r[0] == 0xB5 && r[1] == 0x05 && r[3] == 0x04 {
+            let at = r[2] as usize;
+            for (k, b) in r[4..8].iter().enumerate() {
+                page[(at + k) % 256] = Some(*b);
+            }
+            frames += 1;
+        }
+    }
+    Some(page)
+}
+
+fn write_raigor_page(out: &mut String, colls: &[HidColl], when: &str) {
+    let Some(c) = colls.iter().find(|c| c.page() == 0xFFB5 && c.usage() == 0x0001 && c.out_len() == 8) else { return };
+    let _ = writeln!(out, "\nStatus page (request B5 05), {when}:");
+    let Some(page) = raigor_page(c) else {
+        let _ = writeln!(out, "  no answer");
+        return;
+    };
+    for row in 0..16 {
+        let bytes = page[row * 16..row * 16 + 16].iter().map(|b| b.map_or("--".to_string(), |b| format!("{b:02X}"))).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "  {:02X}: {bytes}", row * 16);
+    }
+}
+
 /// Builds the report text (no UI).
 pub fn listen(vid: u16, pid: u16, ms: u64) -> String {
     let mut out = String::new();
@@ -53,6 +95,10 @@ pub fn listen(vid: u16, pid: u16, ms: u64) -> String {
         return out;
     }
     let _ = writeln!(out, "Product string: {}", hid::product_string(&colls[0]));
+    let raigor = vid == RAIGOR_VID && RAIGOR_PIDS.contains(&pid);
+    if raigor {
+        write_raigor_page(&mut out, &colls, "start");
+    }
     let (tx, rx) = mpsc::channel::<(usize, u128, Vec<u8>)>();
     let start = Instant::now();
     let mut threads = Vec::new();
@@ -116,6 +162,9 @@ pub fn listen(vid: u16, pid: u16, ms: u64) -> String {
     }
     if !any {
         let _ = writeln!(out, "  none");
+    }
+    if raigor {
+        write_raigor_page(&mut out, &colls, "end");
     }
     out
 }
